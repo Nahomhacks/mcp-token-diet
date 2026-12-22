@@ -1,62 +1,45 @@
-import { maskSource, type Language } from "./mask.js";
+import { clip, collapse, elide, lineOf, lineStartsOf, MAX_VALUE_CHARS, numbered, verbatim, type Outline } from "./format.js";
+import { maskSource } from "./mask.js";
 
-/** TypeScript, JavaScript, Go and Rust share this brace-based declaration walker. */
-
-const MAX_VALUE_CHARS = 60;
-
-type Scope = "top" | "class";
+/** Go and Rust share this brace-based declaration walker. */
 
 interface Source {
-  lang: Language;
+  lang: "go" | "rust";
   code: string;
   mask: string;
   /** For each opening bracket, the index of its partner (or the end of file). */
   pair: Map<number, number>;
   lineStarts: number[];
   out: string[];
+  /** Set when a macro invocation may hold declarations that are not listed. */
+  macro?: string;
 }
 
-function pairBrackets(mask: string): Map<number, number> {
+function pairBrackets(mask: string): { pair: Map<number, number>; balanced: boolean } {
   const pair = new Map<number, number>();
   const stack: number[] = [];
   const closers: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
+  let balanced = true;
   for (let i = 0; i < mask.length; i++) {
     const c = mask[i]!;
     if (c === "(" || c === "[" || c === "{") stack.push(i);
     else if (closers[c]) {
       // Drop unmatched inner openers so one typo does not derail the whole file.
       const at = stack.findLastIndex((open) => mask[open] === closers[c]);
+      if (at === -1 || at !== stack.length - 1) balanced = false;
       if (at === -1) continue;
       pair.set(stack[at]!, i);
       stack.length = at;
     }
   }
   for (const open of stack) pair.set(open, mask.length);
-  return pair;
+  return { pair, balanced: balanced && stack.length === 0 };
 }
-
-function lineOf(src: Source, index: number): number {
-  let lo = 0;
-  let hi = src.lineStarts.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (src.lineStarts[mid]! <= index) lo = mid;
-    else hi = mid - 1;
-  }
-  return lo + 1;
-}
-
-const collapse = (text: string) =>
-  text.replace(/\s+/g, " ").replace(/([([<]) /g, "$1").replace(/,? ([)\]>])(?!=)/g, "$1").replace(/, }/g, " }").trim();
-
-const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}…` : text);
 
 /** A `{` after one of these opens a type or value, not the declaration's body. */
 const INLINE_BRACE = /(?:[:|&<,=(]|\b(?:extends|is|keyof|struct|interface))$/;
 /** Rust has no inline object types, and a trailing comma there ends a `where` clause. */
 const RUST_INLINE_BRACE = /(?:::|[=(&|])$/;
-/** `import {`, `export type {` and destructuring such as `const {`. */
-const MODULE_BRACE = /^(?:import|export)(?:\s+type)?$|^(?:export\s+)?(?:declare\s+)?(?:const|let|var)$/;
 const LINE_CONTINUES = /(?:[=+\-*/%&|^!~?:,.<([{]|=>|\b(?:extends|implements|where|new|typeof))$/;
 const NEXT_CONTINUES = /^(?:[.{|&?:=+\-*/%<>^,)\]]|(?:extends|implements|where)\b)/;
 
@@ -76,11 +59,10 @@ function scanStatement(src: Source, start: number, limit: number): Statement {
       lastSignificant = i;
     } else if (c === "{") {
       const before = mask.slice(Math.max(start, lastSignificant - 24), lastSignificant + 1);
-      const head = lastSignificant - start < 24 ? before.trim() : "";
       const opensInline =
         src.lang === "rust" && !/^(?:pub(?:\([^)]*\))? )?use\b/.test(mask.slice(start, start + 24))
           ? RUST_INLINE_BRACE.test(before)
-          : INLINE_BRACE.test(before) || MODULE_BRACE.test(head);
+          : INLINE_BRACE.test(before);
       const inline = i > start && !before.endsWith("=>") && opensInline;
       if (!inline) return { end: pair.get(i)! + 1, body: i };
       i = pair.get(i)!;
@@ -118,25 +100,16 @@ const isAssign = (mask: string) => (i: number) =>
 const isArrow = (mask: string) => (i: number) => mask[i] === "=" && mask[i + 1] === ">";
 
 function emit(src: Source, at: number, depth: number, text: string): void {
-  src.out.push(`${lineOf(src, at)}| ${"  ".repeat(depth)}${text}`);
+  src.out.push(numbered(lineOf(src.lineStarts, at), depth, text));
 }
 
 /** Type declarations are the architecture, so they are kept whole (without comments). */
 function emitVerbatim(src: Source, from: number, to: number, depth: number): void {
-  const column = from - src.lineStarts[lineOf(src, from) - 1]!;
-  const indent = new RegExp(`^[ \\t]{0,${column}}`);
-  const lines = src.code
-    .slice(from, to)
-    .split("\n")
-    .map((line, i) => (i === 0 ? line : line.replace(indent, "")).trimEnd())
-    .filter((line) => line.trim() !== "");
-  if (lines.length === 0) return;
-  emit(src, from, depth, lines[0]!);
-  const pad = "  ".repeat(depth);
-  for (const line of lines.slice(1)) src.out.push(`${pad}${line}`);
+  const line = lineOf(src.lineStarts, from);
+  src.out.push(...verbatim(src.code.slice(from, to), line, from - src.lineStarts[line - 1]!, depth));
 }
 
-/** `{ a, b(x), c }` for object literals, so exported API objects stay visible. */
+/** `{ a, b }` for a long braced value. */
 function objectKeys(src: Source, open: number): string {
   const close = Math.min(src.pair.get(open)!, src.mask.length);
   const keys: string[] = [];
@@ -144,9 +117,7 @@ function objectKeys(src: Source, open: number): string {
   while (from < close && keys.length < 30) {
     let comma = findTopLevel(src, from, close, (i) => src.mask[i] === ",");
     if (comma === -1) comma = close;
-    const segment = collapse(src.code.slice(from, comma));
-    const method = /^(?:async\s+|get\s+|set\s+|\*\s*)*[\w$]+\s*(?:<[^>]*>)?\([^)]*\)/.exec(segment);
-    const key = method?.[0] ?? /^(?:\.\.\.[\w$.]+|[\w$]+|"[^"]*"|'[^']*'|\[[^\]]*\])/.exec(segment)?.[0];
+    const key = /^(?:\.\.[\w$.]+|[\w$]+|"[^"]*"|'[^']*'|\[[^\]]*\])/.exec(collapse(src.code.slice(from, comma)))?.[0];
     if (key) keys.push(key);
     from = comma + 1;
   }
@@ -159,19 +130,9 @@ function summarizeValue(src: Source, from: number, to: number): string {
   const full = collapse(src.code.slice(from, to));
   const arrow = findTopLevel(src, from, to, isArrow(src.mask));
   if (arrow !== -1) return clip(collapse(src.code.slice(from, arrow + 2)), 300);
-  if (/^(?:async\s+)?function\b/.test(full)) {
-    const open = findTopLevel(src, from, to, (i) => src.mask[i] === "{");
-    return collapse(src.code.slice(from, open === -1 ? to : open));
-  }
   if (full.length <= MAX_VALUE_CHARS) return full;
   if (src.mask[from] === "{") return objectKeys(src, from);
-  // Keep the callee or constructor: `z.object(…)`, `new Map(…)`, `[…]`.
-  const call = /^(?:await\s+|new\s+|&)?[\w$.:!]*(?:<[^()=]{0,60}>)?\s*([([{])/.exec(full);
-  if (call) {
-    const closer = { "(": ")", "[": "]", "{": "}" }[call[1] as "(" | "[" | "{"];
-    return `${call[0]}…${closer}`;
-  }
-  return "…";
+  return elide(full);
 }
 
 /** `const x: T = <summary>`, or the whole statement when there is no value. */
@@ -194,16 +155,16 @@ function emitGrouped(src: Source, start: number, end: number, depth: number): vo
   src.out.push(`${"  ".repeat(depth)})`);
 }
 
-const MODIFIERS = /^(?:(?:export|default|declare|abstract|async|unsafe|pub(?:\s*\([^)]*\))?|extern(?:\s*"x*")?)(?![\w$])\s*)*/;
+const MODIFIERS = /^(?:(?:export|unsafe|async|pub(?:\s*\([^)]*\))?|extern(?:\s*"x*")?)(?![\w$])\s*)*/;
 
 /** Emits `header {`, the members of the block, then `}`. */
-function emitContainer(src: Source, start: number, body: number, depth: number, scope: Scope): void {
+function emitContainer(src: Source, start: number, body: number, depth: number): void {
   emit(src, start, depth, `${collapse(src.code.slice(start, body))} {`);
-  walk(src, body + 1, Math.min(src.pair.get(body)!, src.mask.length), depth + 1, scope);
+  walk(src, body + 1, Math.min(src.pair.get(body)!, src.mask.length), depth + 1);
   src.out.push(`${"  ".repeat(depth)}}`);
 }
 
-function declaration(src: Source, start: number, st: Statement, depth: number, scope: Scope): void {
+function declaration(src: Source, start: number, st: Statement, depth: number): void {
   const { code, mask, lang } = src;
   const { end, body } = st;
   const headEnd = body ?? end;
@@ -211,54 +172,35 @@ function declaration(src: Source, start: number, st: Statement, depth: number, s
   const rest = head.replace(MODIFIERS, "");
   const signature = () => emit(src, start, depth, collapse(code.slice(start, headEnd)));
 
-  if (/^(?:import|use|package)\b/.test(rest) || /^export (?:type )?[{*=]/.test(head) || /^extern crate\b/.test(head)) {
+  if (/^(?:use|package|import)\b/.test(rest) || /^extern crate\b/.test(head)) {
     const text = collapse(code.slice(start, end));
     if (lang === "go" && text.startsWith("import (")) return emitVerbatim(src, start, end, depth);
     return emit(src, start, depth, text);
   }
-  if ((lang === "ts" && /^(?:interface|type|enum|const enum)\b/.test(rest)) ||
-      (lang === "rust" && /^(?:struct|enum|union|type)\b/.test(rest)) ||
-      (lang === "go" && /^type\b/.test(rest))) {
+  if ((lang === "rust" && /^(?:struct|enum|union|type)\b/.test(rest)) || (lang === "go" && /^type\b/.test(rest))) {
     return emitVerbatim(src, start, end, depth);
   }
-  if (/^(?:function\b|fn\b|func\b|const fn\b)/.test(rest)) return signature();
+  if (/^(?:fn\b|func\b|const fn\b)/.test(rest)) return signature();
   if (/^macro_rules!/.test(rest)) return signature();
 
-  if (body !== undefined) {
-    if (/^class\b/.test(rest) || /(?:=|\bdefault) ?class\b/.test(head)) return emitContainer(src, start, body, depth, "class");
-    if ((lang === "rust" && (/^(?:impl|trait|mod)\b/.test(rest) || /^extern\b/.test(head))) ||
-        (lang === "ts" && /^(?:namespace|module|global)\b/.test(rest))) {
-      return emitContainer(src, start, body, depth, "top");
+  if (lang === "rust") {
+    if (body !== undefined && (/^(?:impl|trait|mod)\b/.test(rest) || /^extern\b/.test(head))) {
+      return emitContainer(src, start, body, depth);
     }
-  } else if (lang === "rust" && /^mod\b/.test(rest)) {
-    return signature();
+    if (body === undefined && /^mod\b/.test(rest)) return signature();
+    if (body !== undefined && /^(?:[\w]+::)*\w+!/.test(rest) && !src.macro &&
+        /\b(?:fn|struct|enum|trait|impl|mod|static|const)\b/.test(mask.slice(body, end))) {
+      src.macro = `declarations inside the macro at line ${lineOf(src.lineStarts, start)} are not listed`;
+    }
   }
 
   if (lang === "go" && /^(?:const|var) ?\(/.test(rest)) return emitGrouped(src, start, end, depth);
 
-  if (scope === "class") {
-    if (/^static$/.test(head)) return;
-    const assign = findTopLevel(src, start, headEnd, isAssign(mask));
-    if (assign !== -1) return emitBinding(src, start, end, depth);
-    return signature();
-  }
-
-  const binding = /^(?:const|let|var|static)\b/.test(rest);
-  const commonJs = (lang === "js" || lang === "ts") && /^(?:module\.exports|exports\.[\w$]+|[\w$]+\.prototype\.[\w$]+) ?=/.test(head);
-  if (binding || commonJs) {
-    // An arrow with a block body stops at `{`; everything before it is the signature.
-    if (body !== undefined && /(?:=>|\bfunction\b[^=]*\))$/.test(head)) return signature();
-    return emitBinding(src, start, end, depth);
-  }
-  if (/^export default\b/.test(head)) {
-    if (body !== undefined) return signature();
-    const value = start + mask.slice(start, end).indexOf("default") + "default".length;
-    emit(src, start, depth, `export default ${summarizeValue(src, value, end)}`);
-  }
+  if (/^(?:const|let|var|static)\b/.test(rest)) return emitBinding(src, start, end, depth);
   // Anything else is executable code, which signatures leave out.
 }
 
-function walk(src: Source, from: number, to: number, depth: number, scope: Scope): void {
+function walk(src: Source, from: number, to: number, depth: number): void {
   const { mask, pair, code } = src;
   let i = from;
   while (i < to) {
@@ -267,31 +209,25 @@ function walk(src: Source, from: number, to: number, depth: number, scope: Scope
       i++;
       continue;
     }
-    // Decorators and Rust attributes are kept, then the declaration they apply to follows.
-    const annotation =
-      (src.lang === "ts" || src.lang === "js") && c === "@"
-        ? /^@[\w$.]+/.exec(mask.slice(i, i + 200))
-        : src.lang === "rust" && c === "#"
-          ? /^#!?(?=\[)/.exec(mask.slice(i, i + 3))
-          : null;
+    // Rust attributes are kept, then the declaration they apply to follows.
+    const annotation = src.lang === "rust" && c === "#" ? /^#!?(?=\[)/.exec(mask.slice(i, i + 3)) : null;
     if (annotation) {
       let end = i + annotation[0].length;
-      if (mask[end] === "(" || mask[end] === "[") end = pair.get(end)! + 1;
+      if (mask[end] === "[") end = pair.get(end)! + 1;
       emit(src, i, depth, clip(collapse(code.slice(i, end)), 100));
       i = end;
       continue;
     }
     const st = scanStatement(src, i, to);
-    declaration(src, i, st, depth, scope);
+    declaration(src, i, st, depth);
     i = Math.max(st.end, i + 1);
   }
 }
 
-export function braceSignatures(source: string, lang: Language): string[] {
-  const { code, mask } = maskSource(source, lang);
-  const lineStarts = [0];
-  for (let i = source.indexOf("\n"); i !== -1; i = source.indexOf("\n", i + 1)) lineStarts.push(i + 1);
-  const src: Source = { lang, code, mask, pair: pairBrackets(mask), lineStarts, out: [] };
-  walk(src, 0, mask.length, 0, "top");
-  return src.out;
+export function braceSignatures(source: string, lang: "go" | "rust"): Outline {
+  const { code, mask, problem } = maskSource(source, lang);
+  const { pair, balanced } = pairBrackets(mask);
+  const src: Source = { lang, code, mask, pair, lineStarts: lineStartsOf(source), out: [] };
+  walk(src, 0, mask.length, 0);
+  return { lines: src.out, problem: problem ?? (balanced ? src.macro : "brackets do not balance") };
 }

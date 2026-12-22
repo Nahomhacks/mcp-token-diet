@@ -1,6 +1,6 @@
 {
   "name": "mcp-token-diet",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-config MCP server that keeps Claude Code's context small: repo skeletons, code signatures and token-budgeted search.",
   "type": "module",
   "license": "MIT",
@@ -34,11 +34,11 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
     "ignore": "^7.0.18",
+    "typescript": "~5.9.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^20.19.43",
-    "typescript": "^5.9.3",
     "vitest": "^4.1.12"
   },
   "repository": {

@@ -14,15 +14,18 @@ export function isInside(parent: string, child: string): boolean {
 /** Resolves a user-supplied path, following symlinks, and rejects anything outside the root. */
 export async function resolveInside(root: string, target: string): Promise<string> {
   const realRoot = await realpath(root);
+  const outside = () =>
+    new Error(`Path is outside the workspace (${realRoot}): ${target}. Set TOKEN_DIET_ROOT to widen it.`);
+  // Checked on the text first: merely looking up a UNC path contacts the host it names.
+  const wanted = path.resolve(realRoot, target);
+  if (!isInside(realRoot, wanted) && !isInside(path.resolve(root), wanted)) throw outside();
   let real: string;
   try {
-    real = await realpath(path.resolve(realRoot, target));
+    real = await realpath(wanted);
   } catch {
     throw new Error(`Path not found: ${target}`);
   }
-  if (!isInside(realRoot, real)) {
-    throw new Error(`Path is outside the workspace (${realRoot}): ${target}. Set TOKEN_DIET_ROOT to widen it.`);
-  }
+  if (!isInside(realRoot, real)) throw outside();
   return real;
 }
 

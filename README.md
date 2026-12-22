@@ -2,7 +2,7 @@
 
 > **Early release.** Token counts are estimates (characters / 4), not a real tokenizer.
 
-Keep Claude Code's context small. This MCP server lets Claude see the shape of a codebase (tree, signatures, targeted search) before it reads whole files, and reports how many tokens each call avoided.
+Keep Claude Code's context small. This MCP server lets Claude see the shape of a codebase (tree, signatures, targeted search) before it reads whole files, and estimates how many tokens each call avoided compared with reading whole files.
 
 No configuration, no API keys, nothing sent anywhere. It only reads files. The one thing that opens a port is the optional [telemetry page](#telemetry--debugging), on `127.0.0.1`.
 
@@ -49,8 +49,10 @@ Explore with the token-diet tools first; read whole files only when you need the
 Each result ends with a line like this:
 
 ```text
-Tokens (est. 4 chars/token): 2,358 in the original files -> 868 returned; saved 1,490 (63.2%)
+Tokens (est. 4 chars/token): 2,358 in the original files -> 875 returned; saved 1,483 (62.9%)
 ```
+
+"Saved" is an estimate against reading those files whole. It is not a measurement of your actual usage: an agent might have read only part of a file, or none of it.
 
 ### What signature extraction keeps
 
@@ -70,7 +72,7 @@ export class UserService {
 }
 ```
 
-After (excerpt; the whole file comes to about 180 tokens):
+After (excerpt; the whole file comes to about 190 tokens):
 
 ```text
 21| export class UserService {
@@ -87,18 +89,18 @@ The line numbers let Claude read just the range it needs afterwards.
 
 ## Benchmarks
 
-Measured with `npm run benchmark` on 2026-12-21. Tokens are estimates (characters / 4), not a real tokenizer count.
+Measured with `npm run benchmark` on 2026-12-22 (version 0.2.0). Tokens are estimates (characters / 4), not a real tokenizer count.
 
 ### Signature extraction
 
 | Code | Files | Full source | Signatures | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | [`examples/sample-repo`](examples/sample-repo) (TS, JS, Python, Go, Rust) | 5 | 2,358 | 832 | 64.7% |
-| zod 4.6.7 `src/` (TypeScript) | 332 | 755,037 | 112,169 | 85.1% |
-| MCP TypeScript SDK 1.32.3 `dist/esm` (JS and `.d.ts`) | 176 | 379,536 | 65,197 | 82.8% |
-| CPython 3.11.9 `asyncio` | 33 | 126,540 | 16,201 | 87.2% |
-| CPython 3.11.9 `email` | 29 | 97,131 | 10,134 | 89.6% |
-| CPython 3.11.9 `logging` | 3 | 46,107 | 4,189 | 90.9% |
+| zod 4.6.7 `src/` (TypeScript) | 332 | 755,037 | 112,474 | 85.1% |
+| MCP TypeScript SDK 1.32.3 `dist/esm` (JS and `.d.ts`) | 176 | 379,536 | 65,257 | 82.8% |
+| CPython 3.11.9 `asyncio` | 33 | 125,554 | 16,176 | 87.1% |
+| CPython 3.11.9 `email` | 29 | 97,002 | 10,134 | 89.6% |
+| CPython 3.11.9 `logging` | 3 | 46,140 | 4,189 | 90.9% |
 
 The reduction depends on how much of a file is function bodies. Small files and files that are mostly type declarations save less (57% to 81% per language on the sample repo), and a file of pure types saves close to nothing, because types are kept whole. Go and Rust have only been measured on the small sample.
 
@@ -123,7 +125,11 @@ npm run benchmark -- path/to/code "optionalPattern"
 
 ### Parser accuracy
 
-`scripts/check-recall.mjs` and `scripts/check-recall.py` compare the output with the TypeScript compiler and Python's `ast`. Every declaration they look for appeared in the output: 3,453 in zod, 2,289 in the SDK, 2,031 across the Python packages above plus `json`. They check top-level declarations and class members by name and line. They do not check that each signature is complete, or that every body was removed.
+TypeScript and JavaScript are parsed by the TypeScript compiler. `scripts/check-recall.mjs` checks that declarations in its syntax tree reach the output: 3,453 of 3,453 in zod and 2,289 of 2,289 in the SDK. Because it uses the same parser, it tests the formatting, not the parsing.
+
+Python, Go and Rust use lightweight scanners written for this project. `scripts/check-recall.py` compares the Python output with Python's `ast`: all 2,029 declarations across the Python packages above plus `json` appeared. Go and Rust have no such check.
+
+Both scripts check by name and line. They do not check that each signature is complete, or that every body was removed.
 
 ## Telemetry & Debugging
 
@@ -146,17 +152,25 @@ The URL is printed to stderr (stdout carries only MCP messages), which Claude Co
 - Directories: `node_modules`, `.git`, `dist`, `build`, `out`, `coverage`, `target`, `vendor`, `.next`, `__pycache__`, `.venv` and similar caches. A negation such as `!build/` in `.gitignore` brings one back.
 - Everything matched by `.gitignore` (nested files included) and `.git/info/exclude`. Your global git ignore file is not read.
 - Lockfiles, minified files, source maps, images, archives and other binaries.
-- Files that look like secrets (`.env*`, private keys, `.npmrc`, `credentials.json`, Terraform state). This is a file-name check, not a secret scanner.
+- Files that usually hold credentials, by name, including their `.bak`, `.old` and similar copies: `.env*` and `.envrc`, private keys (`id_rsa`, `.pem`, `.key`, `.p8`, `.p12`, `.ppk`, keystores), `.aws/`, `.kube/config`, `kubeconfig`, `.docker/config.json`, `.npmrc`, `.netrc`, `.htpasswd`, `.pgpass`, `credentials` and `secrets` files, service-account and client-secret JSON, Terraform state and `.tfvars`, `wp-config.php`, `appsettings*.json` and `local.settings.json`. Copies named `.example`, `.sample`, `.template` or `.dist` are read.
 - Symlinks in the tree walk.
 - Search and signatures skip files over 1 MB.
 
-The server only reads inside the workspace: `TOKEN_DIET_ROOT` if set, otherwise `CLAUDE_PROJECT_DIR`, otherwise the directory it was started in.
+The server only reads inside the workspace: `TOKEN_DIET_ROOT` if set, otherwise `CLAUDE_PROJECT_DIR`, otherwise the directory it was started in. A network (UNC) or other path that points outside it is refused before it is looked up.
+
+## Redaction
+
+In the files that are read, search results and signatures replace secret-looking values with `[redacted]`: private key blocks, common token formats (AWS, GitHub, GitLab, Slack, Stripe, Google, npm, SendGrid, `sk-` keys, JWTs), passwords in URLs and connection strings, bearer tokens, and values assigned to names containing `password`, `secret`, `token`, `api_key` and the like. Search runs on the redacted text, so a pattern cannot be used to probe a hidden value.
+
+**Redaction is a safety net, not a guarantee.** It misses, among others: passwords made only of words or shorter than 6 characters or containing spaces, secrets under names that give nothing away, values split across lines, and formats not listed above. It can also hide a harmless value that looks like a secret. Keep real credentials out of the workspace.
 
 Output is capped so one call cannot flood the context: about 8,000 tokens for a skeleton, 6,000 for search, 20,000 for signatures. The result says what was left out.
 
 ## Limitations
 
-- The parsers are lightweight scanners, not compilers. Unusual syntax can produce a missing or oversized signature; read the file when something looks off.
+- The Python, Go and Rust readers are lightweight scanners, not compilers. Unusual syntax can produce a missing or oversized signature; read the file when something looks off.
+- When a reader can tell it may have missed something (a syntax error, a literal or bracket that never closes, declarations inside a Rust macro), the outline starts with a `(warning: …)` line. No warning does not prove the outline is complete.
+- Declarations inside blocks such as `if` or `try` are not listed for TypeScript and JavaScript.
 - Code wrapped entirely in a call or IIFE (`define([...], function () {...})`) yields little, because declarations inside function bodies are not listed.
 - Comments and docstrings are removed.
 - Supported languages for signatures: TypeScript, JavaScript (including JSX/TSX), Python, Go, Rust. The tree and search work on any text file.

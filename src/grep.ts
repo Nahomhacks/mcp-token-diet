@@ -3,6 +3,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { contentSkipReason } from "./filters.js";
 import { resolveInside, toPosix } from "./paths.js";
+import { redactSecrets } from "./redact.js";
 import { estimateTokens, formatCount, tokensFromChars, withSavings } from "./tokens.js";
 import { listFiles, walkTree } from "./walk.js";
 
@@ -124,7 +125,8 @@ export async function smartGrep(
     }
     const content = await readFile(file.abs, "utf8").catch(() => undefined);
     if (content === undefined || contentSkipReason(content)) continue;
-    const lines = content.split(/\r?\n/);
+    // Searched after redaction, so a pattern cannot be used to guess a hidden value.
+    const lines = redactSecrets(content, file.abs).split(/\r?\n/);
     const hits = matchingLines(regex, lines);
     if (hits.length === 0) continue;
 

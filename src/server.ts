@@ -8,7 +8,7 @@ import { Telemetry } from "./telemetry.js";
 import { estimateTokens, formatCount } from "./tokens.js";
 import { TelemetryUi } from "./ui.js";
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 

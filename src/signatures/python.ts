@@ -1,6 +1,5 @@
+import { MAX_VALUE_CHARS, type Outline } from "./format.js";
 import { maskSource } from "./mask.js";
-
-const MAX_VALUE_CHARS = 60;
 
 interface LogicalLine {
   line: number;
@@ -10,8 +9,9 @@ interface LogicalLine {
 }
 
 /** Joins lines continued by open brackets, backslashes or multi-line strings. */
-function logicalLines(source: string): LogicalLine[] {
-  const { code, mask } = maskSource(source, "python");
+function logicalLines(source: string): { lines: LogicalLine[]; problem?: string } {
+  const { code, mask, problem } = maskSource(source, "python");
+  let balanced = true;
   const lines: LogicalLine[] = [];
   let start = 0;
   let startLine = 1;
@@ -20,7 +20,10 @@ function logicalLines(source: string): LogicalLine[] {
   for (let i = 0; i <= mask.length; i++) {
     const c = mask[i];
     if (c === "(" || c === "[" || c === "{") depth++;
-    else if (c === ")" || c === "]" || c === "}") depth = Math.max(0, depth - 1);
+    else if (c === ")" || c === "]" || c === "}") {
+      if (depth === 0) balanced = false;
+      else depth--;
+    }
     // Newlines inside strings are masked as "x", so count them from the source.
     const newline = source[i] === "\n";
     if (i === mask.length || (c === "\n" && depth === 0 && !/\\\r?$/.test(mask.slice(start, i)))) {
@@ -38,7 +41,7 @@ function logicalLines(source: string): LogicalLine[] {
     }
     if (newline) line++;
   }
-  return lines;
+  return { lines, problem: problem ?? (balanced && depth === 0 ? undefined : "brackets do not balance") };
 }
 
 const collapse = (text: string) =>
@@ -59,13 +62,14 @@ function topLevel(mask: string, wanted: ":" | "="): number {
   return -1;
 }
 
-export function pythonSignatures(source: string): string[] {
+export function pythonSignatures(source: string): Outline {
+  const { lines, problem } = logicalLines(source);
   const out: string[] = [];
   /** Enclosing classes, outermost first, with the indent of their direct members. */
   const classes: { indent: number; member?: number }[] = [];
   let skipDeeperThan: number | undefined;
 
-  for (const { line, indent, code, mask } of logicalLines(source)) {
+  for (const { line, indent, code, mask } of lines) {
     if (skipDeeperThan !== undefined) {
       if (indent > skipDeeperThan) continue;
       skipDeeperThan = undefined;
@@ -102,5 +106,5 @@ export function pythonSignatures(source: string): string[] {
       }
     }
   }
-  return out;
+  return { lines: out, problem };
 }

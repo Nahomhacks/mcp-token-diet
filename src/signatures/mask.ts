@@ -5,60 +5,39 @@ export interface Masked {
   code: string;
   /** Like `code`, with string contents replaced by "x". Used to find structure. */
   mask: string;
+  /** The first literal or comment that never closes; what follows it cannot be trusted. */
+  problem?: string;
 }
 
-const REGEX_PREFIX = /[(,=:[!&|?{};+\-*%~^<>]/;
-const REGEX_KEYWORDS = /(?:^|[^\w$.])(?:return|typeof|instanceof|case|do|else|in|of|new|delete|void|yield|await)$/;
-
-/** Returns the index just past the string that opens at `i`, or -1 if it is not a string. */
+/** Returns the index just past the string that opens at `i`, or -1 if it never closes. */
 function quotedEnd(src: string, i: number, quote: string, multiline: boolean): number {
   for (let j = i + quote.length; j < src.length; j++) {
     if (src[j] === "\\") j++;
     else if (src.startsWith(quote, j)) return j + quote.length;
     else if (!multiline && src[j] === "\n") return -1;
   }
-  return multiline ? src.length : -1;
+  return -1;
 }
 
-/** Skips a JS template literal, including nested templates inside `${}`. */
-function templateEnd(src: string, i: number): number {
-  let depth = 0;
-  for (let j = i + 1; j < src.length; j++) {
-    const c = src[j]!;
-    if (c === "\\") j++;
-    else if (depth === 0) {
-      if (c === "`") return j + 1;
-      if (c === "$" && src[j + 1] === "{") {
-        depth = 1;
-        j++;
-      }
-    } else if (c === "{") depth++;
-    else if (c === "}") depth--;
-    else if (c === "`") j = templateEnd(src, j) - 1;
-    else if (c === '"' || c === "'") {
-      const end = quotedEnd(src, j, c, false);
-      if (end !== -1) j = end - 1;
+/** Index just past the block comment at `i`, or -1. Rust comments nest; Go's do not. */
+function blockCommentEnd(src: string, i: number, nested: boolean): number {
+  let depth = 1;
+  for (let j = i + 2; j < src.length; j++) {
+    if (src[j] === "*" && src[j + 1] === "/") {
+      j++;
+      if (--depth === 0) return j + 1;
+    } else if (nested && src[j] === "/" && src[j + 1] === "*") {
+      j++;
+      depth++;
     }
-  }
-  return src.length;
-}
-
-function regexEnd(src: string, i: number): number {
-  let inClass = false;
-  for (let j = i + 1; j < src.length && src[j] !== "\n"; j++) {
-    const c = src[j]!;
-    if (c === "\\") j++;
-    else if (c === "[") inClass = true;
-    else if (c === "]") inClass = false;
-    else if (c === "/" && !inClass) return j + 1;
   }
   return -1;
 }
 
-export function maskSource(src: string, lang: Language): Masked {
+export function maskSource(src: string, lang: "python" | "go" | "rust"): Masked {
   const code = src.split("");
   const mask = src.split("");
-  const js = lang === "ts" || lang === "js";
+  let problem: string | undefined;
 
   const blank = (from: number, to: number) => {
     for (let k = from; k < to; k++) if (src[k] !== "\n") code[k] = mask[k] = " ";
@@ -67,9 +46,11 @@ export function maskSource(src: string, lang: Language): Masked {
   const hide = (from: number, to: number) => {
     for (let k = from; k < to; k++) mask[k] = "x";
   };
+  const unterminated = (what: string, at: number) => {
+    problem ??= `unterminated ${what} at line ${src.slice(0, at).split("\n").length}`;
+  };
 
   let i = 0;
-  let last = -1; // index of the last significant character outside comments
   while (i < src.length) {
     const c = src[i]!;
     let end = -1;
@@ -82,64 +63,52 @@ export function maskSource(src: string, lang: Language): Masked {
       continue;
     }
     if (lang !== "python" && c === "/" && src[i + 1] === "*") {
-      const close = src.indexOf("*/", i + 2);
-      end = close === -1 ? src.length : close + 2;
+      end = blockCommentEnd(src, i, lang === "rust");
+      if (end === -1) {
+        unterminated("comment", i);
+        end = src.length;
+      }
       blank(i, end);
       i = end;
       continue;
     }
 
+    /** Masks a literal whose contents start after `open` characters and end `close` before its end. */
+    const literal = (until: number, open: number, close: number, what = "string") => {
+      if (until === -1) {
+        unterminated(what, i);
+        return;
+      }
+      end = until;
+      hide(i + open, end - close);
+    };
+    const raw = lang === "rust" && (c === "r" || c === "b" || c === "c") && !/\w/.test(src[i - 1] ?? "")
+      ? /^[bc]?r(#*)"/.exec(src.slice(i, i + 40))
+      : null;
+
     if (lang === "python" && (c === '"' || c === "'")) {
       const triple = c.repeat(3);
       const quote = src.startsWith(triple, i) ? triple : c;
-      end = quotedEnd(src, i, quote, quote === triple);
-      if (end !== -1) hide(i + quote.length, end - quote.length);
-    } else if (lang === "rust" && (c === "r" || c === "b") && /^b?r#*"/.test(src.slice(i, i + 40)) && !/\w/.test(src[i - 1] ?? "")) {
-      const open = /^b?r(#*)"/.exec(src.slice(i, i + 40))!;
-      const close = src.indexOf(`"${open[1]}`, i + open[0].length);
-      end = close === -1 ? src.length : close + 1 + open[1]!.length;
-      hide(i + open[0].length, close === -1 ? end : close);
+      literal(quotedEnd(src, i, quote, quote === triple), quote.length, quote.length);
+    } else if (raw) {
+      const close = src.indexOf(`"${raw[1]}`, i + raw[0].length);
+      literal(close === -1 ? -1 : close + 1 + raw[1]!.length, raw[0].length, 1 + raw[1]!.length);
     } else if (c === '"') {
-      end = quotedEnd(src, i, c, lang === "rust");
-      if (end !== -1) hide(i + 1, end - 1);
+      literal(quotedEnd(src, i, c, lang === "rust"), 1, 1);
     } else if (c === "'") {
       if (lang === "rust") {
         // A char literal closes right after one character; otherwise it is a lifetime.
-        const literal = /^'(?:\\[^'\n]+|[^\\'\n])'/u.exec(src.slice(i, i + 12));
-        if (literal) {
-          end = i + literal[0].length;
-          hide(i + 1, end - 1);
-        }
+        const char = /^'(?:\\.[^'\n]*|[^\\'\n])'/u.exec(src.slice(i, i + 12));
+        if (char) literal(i + char[0].length, 1, 1);
       } else {
-        end = quotedEnd(src, i, c, false);
-        if (end !== -1) hide(i + 1, end - 1);
+        literal(quotedEnd(src, i, c, false), 1, 1, "rune");
       }
-    } else if (c === "`" && js) {
-      end = templateEnd(src, i);
-      hide(i + 1, end - 1);
     } else if (c === "`" && lang === "go") {
       const close = src.indexOf("`", i + 1);
-      end = close === -1 ? src.length : close + 1;
-      hide(i + 1, end - 1);
-    } else if (c === "/" && js && src[i + 1] !== ">") {
-      const prev = last === -1 ? "" : src[last]!;
-      const allowed =
-        prev === "" ||
-        (REGEX_PREFIX.test(prev) && prev !== "<") ||
-        REGEX_KEYWORDS.test(src.slice(Math.max(0, last - 12), last + 1));
-      if (allowed) {
-        end = regexEnd(src, i);
-        if (end !== -1) hide(i + 1, end - 1);
-      }
+      literal(close === -1 ? -1 : close + 1, 1, 1, "raw string");
     }
 
-    if (end !== -1) {
-      last = end - 1;
-      i = end;
-    } else {
-      if (!/\s/.test(c)) last = i;
-      i++;
-    }
+    i = end === -1 ? i + 1 : end;
   }
-  return { code: code.join(""), mask: mask.join("") };
+  return { code: code.join(""), mask: mask.join(""), problem };
 }

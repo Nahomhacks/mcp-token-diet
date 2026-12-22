@@ -27,26 +27,38 @@ const BINARY_EXTENSIONS = new Set(
 
 export type SkipReason = "lockfile" | "binary" | "minified" | "secret";
 
-/** Classifies a file by name alone. Returns undefined for files worth reading. */
-export function skipReason(fileName: string): SkipReason | undefined {
-  const name = path.basename(fileName).toLowerCase();
-  if (isSecretName(name)) return "secret";
+/** Classifies a file by path alone. Returns undefined for files worth reading. */
+export function skipReason(file: string): SkipReason | undefined {
+  const name = path.basename(file).toLowerCase();
+  if (isSecretFile(file)) return "secret";
   if (LOCKFILES.has(name)) return "lockfile";
   if (/[.-]min\.(js|cjs|mjs|css)$|\.(js|cjs|mjs|css)\.map$|\.tsbuildinfo$|\.snap$/.test(name)) return "minified";
   if (BINARY_EXTENSIONS.has(path.extname(name).slice(1))) return "binary";
   return undefined;
 }
 
-/** Name-based check so credentials are not pulled into model context. Not a secret scanner. */
-export function isSecretName(fileName: string): boolean {
-  const name = fileName.toLowerCase();
-  if (/\.(example|sample|template|dist)$/.test(name)) return false;
-  return (
-    /^\.env(\..*)?$|\.env$/.test(name) ||
-    /^(id_rsa|id_dsa|id_ecdsa|id_ed25519)$/.test(name) ||
-    /\.(pem|key|p12|pfx|jks|keystore|tfstate|tfvars)$/.test(name) ||
-    /^(\.npmrc|\.pypirc|\.netrc|\.git-credentials|credentials\.json|secrets?\.(json|ya?ml|toml))$/.test(name)
-  );
+const SECRET_NAMES = [
+  /^\.env([._-].*)?$|\.env$|^\.envrc$/,
+  /^id_(rsa|dsa|ecdsa|ed25519)(_sk)?([._-](?!pub)[\w-]+)?$/,
+  /\.(pem|key|p8|p12|pfx|ppk|jks|keystore|kdbx|tfstate|tfvars)$|\.tfstate\.[\w.-]+$|\.tfvars\.json$/,
+  /^(\.npmrc|\.pypirc|\.netrc|_netrc|\.git-credentials|\.htpasswd|\.pgpass|\.dockercfg|wp-config\.php)$/,
+  /^credentials(\.(json|ya?ml|toml|ini))?$|^secrets?\.(json|ya?ml|toml)$/,
+  /service[-_.]?account[\w.-]*\.json$|^client_secret[\w.-]*\.json$/,
+  /^kubeconfig(\.(ya?ml|conf))?$|\.kubeconfig$/,
+  /^appsettings(\.[\w-]+)*\.json$|^local\.settings\.json$/,
+];
+
+/** Folders whose files hold credentials whatever they are called. */
+const SECRET_PLACES = /(^|\/)(\.aws\/[^/]+|\.kube\/config|\.docker\/config\.json)$/;
+
+/** Name-based check so credential files are never opened. Contents are redacted separately. */
+export function isSecretFile(file: string): boolean {
+  const full = file.replaceAll("\\", "/").toLowerCase();
+  // A backup of a secret is still a secret.
+  const unbacked = full.replace(/(\.(bak|backup|old|orig|save|swp)|~)+$/, "");
+  const name = unbacked.slice(unbacked.lastIndexOf("/") + 1);
+  if (/\.(example|sample|template|dist)(\.json)?$/.test(name)) return false;
+  return SECRET_PLACES.test(unbacked) || SECRET_NAMES.some((pattern) => pattern.test(name));
 }
 
 /** Content-based checks for files whose name gave nothing away. */

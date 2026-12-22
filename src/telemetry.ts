@@ -83,7 +83,12 @@ export async function heaviestFiles(root: string, limit = 15): Promise<HeavyFile
       if (lang && file.size <= 1_000_000) {
         const source = await readFile(file.abs, "utf8").catch(() => undefined);
         if (source !== undefined && !contentSkipReason(source)) {
-          heavy.signatureTokens = Math.min(heavy.tokens, estimateTokens(extractSignatures(source, lang)));
+          try {
+            const outline = extractSignatures(source, lang, file.abs);
+            heavy.signatureTokens = Math.min(heavy.tokens, estimateTokens(outline));
+          } catch {
+            // A file the reader cannot parse is listed without an outline size.
+          }
         }
       }
       return heavy;

@@ -1,4 +1,5 @@
-// Parser check: every declaration the TypeScript compiler sees should appear in our signatures.
+// Output check: every declaration in the compiler's syntax tree should appear in our signatures.
+// The reader uses the same compiler, so this tests the formatting, not the parsing.
 // Usage: npm run build && node scripts/check-recall.mjs <dir>
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -19,7 +20,7 @@ const missed = [];
 for (const file of files) {
   const text = readFileSync(file, "utf8").replaceAll("\r\n", "\n");
   const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
-  const out = extractSignatures(text, languageFor(file)).split("\n");
+  const out = extractSignatures(text, languageFor(file), file).split("\n");
   const found = new Map(); // line -> output text from that line on
   out.forEach((line, i) => {
     const m = /^(\d+)\| /.exec(line);

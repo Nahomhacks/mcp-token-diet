@@ -112,7 +112,7 @@ export async function walkTree(root: string, dir: string, maxFiles = MAX_FILES):
       }
       const childAbs = path.join(abs, entry.name);
       const isDir = entry.isDirectory();
-      if ((!isDir && !entry.isFile()) || isExcluded(layers, childAbs, entry.name, isDir) || (!isDir && skipReason(entry.name))) {
+      if ((!isDir && !entry.isFile()) || isExcluded(layers, childAbs, entry.name, isDir) || (!isDir && skipReason(childAbs))) {
         skipped++;
         continue;
       }

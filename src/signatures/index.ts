@@ -2,11 +2,13 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { contentSkipReason, skipReason } from "../filters.js";
 import { resolveInside, toPosix } from "../paths.js";
+import { redactSecrets } from "../redact.js";
 import { estimateTokens, formatCount, savings, withSavings } from "../tokens.js";
 import { isIgnoredPath } from "../walk.js";
 import { braceSignatures } from "./braces.js";
 import type { Language } from "./mask.js";
 import { pythonSignatures } from "./python.js";
+import { typescriptSignatures } from "./typescript.js";
 
 export type { Language };
 
@@ -26,10 +28,15 @@ export function languageFor(file: string): Language | undefined {
   return EXTENSIONS[path.extname(file).toLowerCase()];
 }
 
-export function extractSignatures(source: string, lang: Language): string {
-  const normalized = source.replace(/^﻿/, "").replaceAll("\r\n", "\n");
-  const lines = lang === "python" ? pythonSignatures(normalized) : braceSignatures(normalized, lang);
-  return lines.join("\n");
+/** The outline of `source`. The file name, when known, tells TSX from TypeScript. */
+export function extractSignatures(source: string, lang: Language, fileName?: string): string {
+  const normalized = source.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n");
+  const { lines, problem } =
+    lang === "python" ? pythonSignatures(normalized)
+    : lang === "go" || lang === "rust" ? braceSignatures(normalized, lang)
+    : typescriptSignatures(normalized, lang, fileName);
+  const warning = problem ? [`(warning: ${problem}; this outline may be incomplete, so read the file)`] : [];
+  return [...warning, ...lines].join("\n");
 }
 
 interface FileResult {
@@ -62,9 +69,10 @@ async function processFile(root: string, requested: string): Promise<FileResult>
   if (byContent) return skip(`${byContent} file`);
 
   const original = estimateTokens(source);
-  let signatures = extractSignatures(source, lang);
+  const safe = redactSecrets(source, file);
+  let signatures = extractSignatures(safe, lang, file);
   // Never return more than the file itself (tiny or declaration-only files).
-  if (estimateTokens(signatures) >= original) signatures = source.trimEnd();
+  if (estimateTokens(signatures) >= original) signatures = safe.trimEnd();
   else if (!signatures) signatures = "(no declarations found)";
   const { percent } = savings(original, estimateTokens(signatures));
   return {
@@ -89,7 +97,11 @@ export async function extractCodeSignatures(
       omitted.push(requested);
       continue;
     }
-    const result = await processFile(root, requested);
+    // One file that cannot be read or parsed must not lose the rest of the batch.
+    const result = await processFile(root, requested).catch((error: Error): FileResult => ({
+      block: `== ${requested}: skipped (could not be processed: ${error.message}; read the file)`,
+      original: 0,
+    }));
     const cost = estimateTokens(result.block);
     if (used + cost > SIGNATURES_TOKEN_BUDGET) {
       if (blocks.length > 0) {
