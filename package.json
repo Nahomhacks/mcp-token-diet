@@ -1,0 +1,49 @@
+{
+  "name": "mcp-token-diet",
+  "version": "0.1.0",
+  "description": "Zero-config MCP server that keeps Claude Code's context small: repo skeletons, code signatures and token-budgeted search.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "mcp-token-diet": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "postbuild": "node -e \"require('node:fs').chmodSync('dist/index.js',0o755)\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "benchmark": "node scripts/benchmark.mjs",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "claude-code",
+    "tokens",
+    "context-window"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "ignore": "^7.0.18",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nahomhacks/mcp-token-diet.git"
+  },
+  "homepage": "https://github.com/Nahomhacks/mcp-token-diet#readme"
+}
